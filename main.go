@@ -220,15 +220,34 @@ func (c *memCacheStore) get(key string) (cacheEntry, bool) {
 func (c *memCacheStore) set(key string, body []byte, ct string, ttl time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.m) >= maxCacheEntries {
-		now := time.Now()
+	now := time.Now()
+	_, exists := c.m[key]
+	if !exists && len(c.m) >= maxCacheEntries {
 		for k, v := range c.m {
 			if now.After(v.expiresAt) {
 				delete(c.m, k)
 			}
 		}
+		if len(c.m) >= maxCacheEntries {
+			c.evictSoonestLocked()
+		}
 	}
-	c.m[key] = cacheEntry{body: body, contentType: ct, expiresAt: time.Now().Add(ttl)}
+	c.m[key] = cacheEntry{body: body, contentType: ct, expiresAt: now.Add(ttl)}
+}
+
+// evictSoonestLocked removes the entry that expires first. The caller must hold c.mu.
+func (c *memCacheStore) evictSoonestLocked() {
+	var oldestKey string
+	var oldest time.Time
+	first := true
+	for k, v := range c.m {
+		if first || v.expiresAt.Before(oldest) {
+			oldestKey, oldest, first = k, v.expiresAt, false
+		}
+	}
+	if !first {
+		delete(c.m, oldestKey)
+	}
 }
 
 func (c *memCacheStore) evict() {
@@ -397,11 +416,10 @@ func withCache(ttl time.Duration, h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// cacheKey uses only the path. No cached handler reads the query string, so
+// varying it (for example /?a=1, /?a=2) must not create new entries.
 func cacheKey(r *http.Request) string {
-	if r.URL.RawQuery == "" {
-		return r.URL.Path
-	}
-	return r.URL.Path + "?" + r.URL.RawQuery
+	return r.URL.Path
 }
 
 func chain(ttl time.Duration, h http.HandlerFunc) http.Handler {
